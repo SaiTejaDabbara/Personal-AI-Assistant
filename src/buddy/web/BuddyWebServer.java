@@ -2,6 +2,7 @@ package buddy.web;
 
 import buddy.commands.Commands;
 import buddy.brain.ChatModelConfig;
+import buddy.LocalModelRuntime;
 
 import com.sun.net.httpserver.HttpExchange;
 import com.sun.net.httpserver.HttpServer;
@@ -14,7 +15,9 @@ import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.ArrayList;
 import java.util.List;
+import java.util.Locale;
 import java.util.Map;
+import java.util.concurrent.TimeUnit;
 import java.util.concurrent.Executors;
 import java.net.http.HttpClient;
 import java.net.http.HttpRequest;
@@ -22,6 +25,10 @@ import java.net.http.HttpResponse;
 import java.net.URI;
 import java.time.Duration;
 import java.util.Base64;
+import java.util.zip.ZipEntry;
+import java.util.zip.ZipInputStream;
+import java.io.ByteArrayInputStream;
+import java.util.regex.Pattern;
 
 public class BuddyWebServer {
 
@@ -42,6 +49,7 @@ public class BuddyWebServer {
     server.createContext("/api/dashboard", this::handleDashboard);
     server.createContext("/api/chat-model", this::handleChatModel);
     server.createContext("/api/image", this::handleImage);
+    server.createContext("/api/analyze-file", this::handleAnalyzeFile);
 
     server.start();
   }
@@ -75,6 +83,117 @@ public class BuddyWebServer {
   private void handleStatus(HttpExchange exchange) throws IOException {
     String body = "{\"ok\":true,\"status\":\"online\",\"voice\":\"ready\"}";
     sendJson(exchange, 200, body);
+  }
+
+  private void handleAnalyzeFile(HttpExchange exchange) throws IOException {
+    if (!"POST".equalsIgnoreCase(exchange.getRequestMethod())) {
+      sendJson(exchange, 405, "{\"ok\":false,\"message\":\"Method not allowed\"}");
+      return;
+    }
+
+    String body = new String(exchange.getRequestBody().readNBytes(32 * 1024 * 1024), StandardCharsets.UTF_8);
+    String fileName = readJsonString(body, "filename");
+    String mimeType = readJsonString(body, "mimeType");
+    String dataUrl = readJsonString(body, "data");
+    String prompt = readJsonString(body, "prompt");
+
+    if (fileName == null || fileName.isBlank() || dataUrl == null || dataUrl.isBlank()) {
+      sendJson(exchange, 400, "{\"ok\":false,\"message\":\"File data is required\"}");
+      return;
+    }
+    if (prompt == null || prompt.isBlank()) {
+      prompt = "Summarize this file clearly, identify the important details, and describe useful next steps.";
+    }
+
+    int comma = dataUrl.indexOf(',');
+    String encoded = comma >= 0 ? dataUrl.substring(comma + 1) : dataUrl;
+    if (encoded.length() > 27 * 1024 * 1024) {
+      sendJson(exchange, 413, "{\"ok\":false,\"message\":\"File is too large. Maximum size is 20 MB.\"}");
+      return;
+    }
+
+    byte[] fileBytes;
+    try {
+      fileBytes = Base64.getDecoder().decode(encoded);
+    } catch (IllegalArgumentException e) {
+      sendJson(exchange, 400, "{\"ok\":false,\"message\":\"Invalid file data\"}");
+      return;
+    }
+    if (fileBytes.length > 20 * 1024 * 1024) {
+      sendJson(exchange, 413, "{\"ok\":false,\"message\":\"File is too large. Maximum size is 20 MB.\"}");
+      return;
+    }
+
+    String lowerName = fileName.toLowerCase(Locale.ROOT);
+    String lowerMime = mimeType == null ? "" : mimeType.toLowerCase(Locale.ROOT);
+    String extracted;
+    if (lowerMime.startsWith("image/")) {
+      sendJson(exchange, 400, "{\"ok\":false,\"message\":\"Use the image analysis endpoint for image files\"}");
+      return;
+    } else if (lowerMime.startsWith("text/")
+        || lowerName.endsWith(".txt")
+        || lowerName.endsWith(".md")
+        || lowerName.endsWith(".csv")
+        || lowerName.endsWith(".json")
+        || lowerName.endsWith(".xml")
+        || lowerName.endsWith(".log")) {
+      extracted = new String(fileBytes, StandardCharsets.UTF_8);
+      extracted = trimExtractedText(extracted);
+    } else if (lowerName.endsWith(".pdf") || "application/pdf".equals(lowerMime)) {
+      extracted = extractPdfText(fileBytes, fileName);
+    } else if (lowerName.endsWith(".docx")
+        || lowerName.endsWith(".xlsx")
+        || lowerName.endsWith(".pptx")
+        || lowerMime.contains("officedocument")) {
+      extracted = extractOfficeText(fileBytes);
+    } else if (lowerMime.startsWith("audio/")) {
+      extracted = "[Audio attachment: " + fileName + ", "
+          + formatBytes(fileBytes.length) + ". The browser can preview this audio. "
+          + "Automatic transcription is not available in this runtime.]";
+    } else {
+      sendJson(exchange, 415, "{\"ok\":false,\"message\":\"Unsupported file format: " + jsonEscape(fileName) + "\"}");
+      return;
+    }
+
+    String combinedPrompt = "Analyze the following attached file.\n\n"
+        + "FILE NAME: " + fileName + "\n"
+        + "CONTENT:\n" + extracted + "\n\n"
+        + "USER REQUEST: " + prompt;
+
+    String requestJson = "{"
+        + "\"prompt\":\"" + jsonEscape(combinedPrompt) + "\","
+        + "\"stream\":false,"
+        + ChatModelConfig.getInstance().completionOptionsJson()
+        + "}";
+
+    try {
+      HttpRequest request = HttpRequest.newBuilder()
+          .uri(URI.create(LocalModelRuntime.CHAT_COMPLETION_URL))
+          .timeout(Duration.ofSeconds(120))
+          .header("Content-Type", "application/json")
+          .POST(HttpRequest.BodyPublishers.ofString(requestJson))
+          .build();
+      HttpResponse<String> response = HttpClient.newBuilder()
+          .connectTimeout(Duration.ofSeconds(5))
+          .build()
+          .send(request, HttpResponse.BodyHandlers.ofString());
+      if (response.statusCode() != 200) {
+        sendJson(exchange, 502, "{\"ok\":false,\"message\":\"Local analysis model returned HTTP "
+            + response.statusCode() + "\"}");
+        return;
+      }
+      String result = readNestedJsonString(response.body(), "content");
+      if (result == null || result.isBlank()) {
+        sendJson(exchange, 502, "{\"ok\":false,\"message\":\"The analysis model returned no result\"}");
+        return;
+      }
+      sendJson(exchange, 200, "{\"ok\":true,\"response\":\"" + jsonEscape(result) + "\"}");
+    } catch (java.net.http.HttpTimeoutException e) {
+      sendJson(exchange, 504, "{\"ok\":false,\"message\":\"File analysis timed out. Try a smaller file.\"}");
+    } catch (Exception e) {
+      sendJson(exchange, 502, "{\"ok\":false,\"message\":\"File analysis unavailable: "
+          + jsonEscape(e.getMessage()) + "\"}");
+    }
   }
 
   private void handleImage(HttpExchange exchange) throws IOException {
@@ -144,6 +263,96 @@ public class BuddyWebServer {
       sendJson(exchange, 502, "{\"ok\":false,\"message\":\"Vision model unavailable: "
           + jsonEscape(e.getMessage()) + "\"}");
     }
+  }
+
+  private String trimExtractedText(String text) {
+    if (text == null) return "";
+    String cleaned = text.replace('\u0000', ' ').trim();
+    if (cleaned.length() > 50000) {
+      return cleaned.substring(0, 50000) + "\n[Text truncated after 50,000 characters.]";
+    }
+    return cleaned;
+  }
+
+  private String formatBytes(long bytes) {
+    if (bytes < 1024) return bytes + " bytes";
+    if (bytes < 1024 * 1024) return (bytes / 1024) + " KB";
+    return String.format(Locale.ROOT, "%.1f MB", bytes / (1024.0 * 1024.0));
+  }
+
+  private String extractPdfText(byte[] pdfBytes, String fileName) {
+    Path tempFile = null;
+    try {
+      tempFile = Files.createTempFile("buddy-file-", ".pdf");
+      Files.write(tempFile, pdfBytes);
+      Path projectRoot = Path.of(System.getProperty("user.dir")).toAbsolutePath().normalize();
+      Path python = projectRoot.resolve(".venv").resolve("Scripts").resolve("python.exe");
+      if (!Files.isRegularFile(python)) {
+        python = projectRoot.getParent().resolve(".venv").resolve("Scripts").resolve("python.exe");
+      }
+      if (!Files.isRegularFile(python)) {
+        return "[PDF attachment: " + fileName + ", " + formatBytes(pdfBytes.length)
+            + ". Text extraction requires the local Python environment.]";
+      }
+
+      String script = "import sys; from pypdf import PdfReader; r=PdfReader(sys.argv[1]); "
+          + "print('\\n'.join((p.extract_text() or '') for p in r.pages))";
+      Process process = new ProcessBuilder(python.toString(), "-c", script, tempFile.toString())
+          .redirectErrorStream(true)
+          .start();
+      byte[] output = process.getInputStream().readNBytes(2 * 1024 * 1024);
+      boolean finished = process.waitFor(20, TimeUnit.SECONDS);
+      if (!finished) {
+        process.destroyForcibly();
+        return "[PDF attachment: " + fileName + ". Text extraction timed out.]";
+      }
+      if (process.exitValue() != 0) {
+        String details = new String(output, StandardCharsets.UTF_8).trim();
+        if (details.toLowerCase(Locale.ROOT).contains("no module named pypdf")) {
+          return "[PDF attachment: " + fileName + ". Install pypdf in the Buddy Python environment for text extraction.]";
+        }
+        return "[PDF attachment: " + fileName + ". Text extraction failed.]";
+      }
+      String text = trimExtractedText(new String(output, StandardCharsets.UTF_8));
+      return text.isBlank() ? "[PDF attachment: " + fileName + ". No selectable text was found.]" : text;
+    } catch (Exception e) {
+      return "[PDF attachment: " + fileName + ". Text extraction unavailable.]";
+    } finally {
+      if (tempFile != null) {
+        try {
+          Files.deleteIfExists(tempFile);
+        } catch (IOException ignored) {
+        }
+      }
+    }
+  }
+
+  private String extractOfficeText(byte[] officeBytes) {
+    StringBuilder text = new StringBuilder();
+    try (ZipInputStream zip = new ZipInputStream(new ByteArrayInputStream(officeBytes))) {
+      ZipEntry entry;
+      while ((entry = zip.getNextEntry()) != null) {
+        String name = entry.getName();
+        if (name.startsWith("word/") || name.startsWith("ppt/slides/")
+            || name.startsWith("xl/sharedStrings") || name.endsWith("sheet") && name.startsWith("xl/worksheets/")) {
+          if (entry.isDirectory()) continue;
+          String xml = new String(zip.readAllBytes(), StandardCharsets.UTF_8);
+          xml = xml.replaceAll("<[^>]+>", " ");
+          xml = xml.replace("&amp;", "&")
+              .replace("&lt;", "<")
+              .replace("&gt;", ">")
+              .replace("&quot;", "\"")
+              .replace("&apos;", "'");
+          text.append(xml).append('\n');
+        }
+      }
+    } catch (Exception e) {
+      return "[Office document attachment. The document structure could not be read.]";
+    }
+    String extracted = trimExtractedText(text.toString().replaceAll(Pattern.quote("  "), " "));
+    return extracted.isBlank()
+        ? "[Office document attachment. No readable text was found.]"
+        : extracted;
   }
 
   private String readJsonString(String json, String key) {
@@ -1197,6 +1406,15 @@ public class BuddyWebServer {
             .message.buddy { padding: 3px 4px; color: #e1deea; }
             .message.error { color: #ff9aab; }
             .command-form { flex: 0 0 auto; align-items: center; gap: 9px; margin-top: 8px; padding: 7px; border: 1px solid #393944; border-radius: 16px; background: #191a21; }
+            .attachment-preview { display: none; align-items: center; gap: 12px; margin: 8px 0 0; padding: 10px 12px; border: 1px solid #393944; border-radius: 12px; background: #191a21; }
+            .attachment-preview.visible { display: flex; }
+            .attachment-preview img, .attachment-preview video { width: 72px; height: 72px; object-fit: cover; border-radius: 8px; }
+            .attachment-preview audio { max-width: 260px; height: 38px; }
+            .attachment-preview .pdf-preview { width: 72px; height: 72px; display: grid; place-items: center; border-radius: 8px; background: #302238; color: #efc9ff; font-weight: 800; }
+            .attachment-preview-info { min-width: 0; flex: 1; }
+            .attachment-preview-name { display: block; max-width: 420px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: #e9e6f1; }
+            .attachment-preview-meta { color: #9795a3; font-size: .72rem; }
+            .attachment-remove { width: 32px; height: 32px; border: 1px solid #454551; border-radius: 8px; background: #24252d; color: #d8d6df; cursor: pointer; }
             .command-input { min-height: 44px; padding: 10px 8px; border: 0; border-radius: 10px; background: transparent; font-size: .94rem; letter-spacing: 0; }
             .command-input:focus { border: 0; box-shadow: none; }
             .command-input::placeholder { color: #888794; }
@@ -1361,9 +1579,10 @@ public class BuddyWebServer {
                     <div class="chat-box" id="chatBox" aria-live="polite" aria-relevant="additions">
                     <div class="message buddy" style="margin: 0;">Hi, I’m Buddy. You can type or tap the microphone and talk to me.</div>
                     </div>
+                    <div id="attachmentPreview" class="attachment-preview" aria-live="polite"></div>
                     <form id="commandForm" class="command-form">
-                    <input id="imageInput" type="file" accept="image/png,image/jpeg,image/webp,image/gif" hidden />
-                    <button id="imageBtn" class="mic-button" type="button" aria-label="Attach an image" title="Attach an image">+</button>
+                    <input id="fileInput" type="file" accept="image/*,.pdf,.txt,.md,.csv,.json,.xml,.log,.docx,.xlsx,.pptx,audio/*" hidden />
+                    <button id="fileBtn" class="mic-button" type="button" aria-label="Attach a file" title="Attach a file">+</button>
                     <button id="micBtn" class="mic-button" type="button" aria-label="Start voice input" title="Start voice input">🎙</button>
                     <input id="commandInput" class="command-input" type="text" autocomplete="off" aria-label="Message Buddy" placeholder="Message Buddy or use your voice..." />
                     <button id="sendBtn" class="send-button" type="submit" aria-label="Send message" title="Send">↑</button>
@@ -1419,8 +1638,9 @@ public class BuddyWebServer {
             const sendBtn = document.getElementById('sendBtn');
             const chatBox = document.getElementById('chatBox');
             const micBtn = document.getElementById('micBtn');
-            const imageBtn = document.getElementById('imageBtn');
-            const imageInput = document.getElementById('imageInput');
+            const fileBtn = document.getElementById('fileBtn');
+            const fileInput = document.getElementById('fileInput');
+            const attachmentPreview = document.getElementById('attachmentPreview');
             const sectionView = document.getElementById('sectionView');
             const mainPanel = document.querySelector('.main-panel');
             const lowerGrid = document.querySelector('.lower-grid');
@@ -1429,31 +1649,96 @@ public class BuddyWebServer {
             let finalTranscript = '';
             let recognitionError = false;
             let selectedSection = 'home';
-            let selectedImage = null;
-            let selectedImageName = '';
+            let selectedFile = null;
+            let selectedFileName = '';
 
-            imageBtn.addEventListener('click', () => imageInput.click());
-            imageInput.addEventListener('change', () => {
-              const file = imageInput.files && imageInput.files[0];
+            const supportedFile = (file) => {
+              const name = file.name.toLowerCase();
+              return file.type.startsWith('image/')
+                || file.type.startsWith('text/')
+                || file.type.startsWith('audio/')
+                || file.type === 'application/pdf'
+                || ['.pdf','.txt','.md','.csv','.json','.xml','.log','.docx','.xlsx','.pptx']
+                  .some((extension) => name.endsWith(extension));
+            };
+
+            const formatFileSize = (bytes) => bytes < 1024 * 1024
+              ? Math.max(1, Math.round(bytes / 1024)) + ' KB'
+              : (bytes / (1024 * 1024)).toFixed(1) + ' MB';
+
+            function clearAttachment() {
+              selectedFile = null;
+              selectedFileName = '';
+              fileInput.value = '';
+              attachmentPreview.replaceChildren();
+              attachmentPreview.classList.remove('visible');
+              commandInput.placeholder = 'Message Buddy or use your voice...';
+            }
+
+            function showAttachmentPreview(file, dataUrl) {
+              selectedFile = dataUrl;
+              selectedFileName = file.name;
+              attachmentPreview.replaceChildren();
+              attachmentPreview.classList.add('visible');
+
+              if (file.type.startsWith('image/')) {
+                const preview = document.createElement('img');
+                preview.src = dataUrl;
+                preview.alt = file.name;
+                attachmentPreview.appendChild(preview);
+              } else if (file.type.startsWith('audio/')) {
+                const preview = document.createElement('audio');
+                preview.src = dataUrl;
+                preview.controls = true;
+                attachmentPreview.appendChild(preview);
+              } else {
+                const preview = document.createElement('div');
+                preview.className = 'pdf-preview';
+                const name = file.name.toLowerCase();
+                preview.textContent = name.endsWith('.pdf') ? 'PDF'
+                  : name.match(/\\.(docx?|xlsx?|pptx?)$/) ? 'DOC'
+                  : 'TXT';
+                attachmentPreview.appendChild(preview);
+              }
+
+              const info = document.createElement('div');
+              info.className = 'attachment-preview-info';
+              const name = document.createElement('span');
+              name.className = 'attachment-preview-name';
+              name.textContent = file.name;
+              const meta = document.createElement('span');
+              meta.className = 'attachment-preview-meta';
+              meta.textContent = formatFileSize(file.size) + ' • Ready to send';
+              info.append(name, meta);
+
+              const remove = document.createElement('button');
+              remove.type = 'button';
+              remove.className = 'attachment-remove';
+              remove.textContent = '×';
+              remove.setAttribute('aria-label', 'Remove attached file');
+              remove.addEventListener('click', clearAttachment);
+
+              attachmentPreview.append(info, remove);
+              commandInput.placeholder = 'Ask about ' + file.name + '...';
+              commandInput.focus();
+            }
+
+            fileBtn.addEventListener('click', () => fileInput.click());
+            fileInput.addEventListener('change', () => {
+              const file = fileInput.files && fileInput.files[0];
               if (!file) return;
-              if (!file.type.startsWith('image/')) {
-                addMessage('Please attach a PNG, JPG, JPEG, WEBP, or GIF image.', 'error');
-                imageInput.value = '';
+              if (!supportedFile(file)) {
+                addMessage('Unsupported format. Attach an image, PDF, text, Office document, or audio file.', 'error');
+                fileInput.value = '';
                 return;
               }
-              if (file.size > 10 * 1024 * 1024) {
-                addMessage('The image is too large. Choose an image under 10 MB.', 'error');
-                imageInput.value = '';
+              if (file.size > 20 * 1024 * 1024) {
+                addMessage('The file is too large. Choose a file under 20 MB.', 'error');
+                fileInput.value = '';
                 return;
               }
               const reader = new FileReader();
-              reader.onload = () => {
-                selectedImage = reader.result;
-                selectedImageName = file.name;
-                addMessage('Image attached: ' + selectedImageName, 'user');
-                commandInput.placeholder = 'Ask about ' + selectedImageName + '...';
-                commandInput.focus();
-              };
+              reader.onload = () => showAttachmentPreview(file, reader.result);
               reader.readAsDataURL(file);
             });
 
@@ -1468,7 +1753,7 @@ public class BuddyWebServer {
 
             async function sendCommand(command) {
               const text = command.trim();
-              if ((!text && !selectedImage) || sendBtn.disabled) return;
+              if ((!text && !selectedFile) || sendBtn.disabled) return;
 
               if (text) addMessage('You: ' + text, 'user');
               commandInput.value = '';
@@ -1479,17 +1764,29 @@ public class BuddyWebServer {
 
               try {
                 let response;
-                if (selectedImage) {
-                  const prompt = text || 'Describe this image clearly and identify any visible text.';
-                  response = await fetch('/api/image', {
-                    method: 'POST',
-                    headers: { 'Content-Type': 'application/json;charset=UTF-8' },
-                    body: JSON.stringify({ image: selectedImage, prompt })
-                  });
-                  selectedImage = null;
-                  selectedImageName = '';
-                  imageInput.value = '';
-                  commandInput.placeholder = 'Message Buddy or use your voice...';
+                if (selectedFile) {
+                  const file = fileInput.files && fileInput.files[0];
+                  const mimeType = file ? file.type : '';
+                  const prompt = text || 'Summarize this attachment and identify the most important details.';
+                  if (mimeType.startsWith('image/')) {
+                    response = await fetch('/api/image', {
+                      method: 'POST',
+                      headers: { 'Content-Type': 'application/json;charset=UTF-8' },
+                      body: JSON.stringify({ image: selectedFile, prompt })
+                    });
+                  } else {
+                    response = await fetch('/api/analyze-file', {
+                      method: 'POST',
+                      headers: { 'Content-Type': 'application/json;charset=UTF-8' },
+                      body: JSON.stringify({
+                        filename: selectedFileName,
+                        mimeType,
+                        data: selectedFile,
+                        prompt
+                      })
+                    });
+                  }
+                  clearAttachment();
                 } else {
                   response = await fetch('/api/command', {
                     method: 'POST',
